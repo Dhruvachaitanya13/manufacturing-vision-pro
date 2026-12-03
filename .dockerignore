@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+venv
+__pycache__
+*.pyc
+data
+logs
+tests
+screenshots
+docs
+*.pt
+!models/**/best.pt

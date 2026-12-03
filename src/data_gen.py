@@ -1,136 +1,144 @@
+import random
+
+import albumentations as A
 import cv2
 import numpy as np
 import yaml
-import random
-import albumentations as A
-from pathlib import Path
-from tqdm import tqdm
 from loguru import logger
+from tqdm import tqdm
+
 from .config import settings
+
+# YOLO class ids. Order matters: it is the index in data.yaml.
+CLASSES = ("scratch", "stain", "pit")
+
 
 class AdvancedDataFactory:
     """
-    Generates synthetic industrial datasets.
-    Simulates:
-    1. Base Material: Brushed Metal, Plastic, Ceramic textures.
-    2. Defects: Linear Scratches, Circular Pits, Surface Stains.
-    3. Noise: Sensor noise, lighting variations.
+    Generates a synthetic surface-inspection dataset in YOLO format.
+
+    Each image is a brushed-metal texture with sensor noise and a lighting
+    gradient. A configurable share of images get 1-3 defects, each one of:
+
+    * scratch: a thin dark line, sometimes curved
+    * stain: an irregular, blurred, slightly darker blob
+    * pit: a small dark crater with a bright rim
     """
-    
-    def __init__(self, num_train: int = 500, num_val: int = 100):
+
+    def __init__(self, num_train: int = 500, num_val: int = 100, defect_rate: float = 0.6, seed: int = 42):
         self.num_train = num_train
         self.num_val = num_val
+        self.defect_rate = defect_rate
+        self.rng = random.Random(seed)
+        self.np_rng = np.random.default_rng(seed)
+        self.size = settings.IMG_SIZE
         self.dataset_dir = settings.DATA_PATH / "dataset"
-        
-        # Initialize Albumentations pipeline for realism
-        self.augmentor = A.Compose([
-            A.RandomBrightnessContrast(p=0.5),
-            A.GaussNoise(var_limit=(10.0, 50.0), p=0.4),
-            A.GaussianBlur(blur_limit=(3, 7), p=0.3),
-            A.MotionBlur(p=0.1) # Simulate conveyor belt movement
-        ])
-        
+
+        # Applied before defects are drawn so defects keep crisp edges.
+        self.augmentor = A.Compose(
+            [
+                A.RandomBrightnessContrast(p=0.5),
+                A.GaussNoise(std_range=(0.01, 0.04), per_channel=False, p=0.4),  # mild sensor noise
+                A.GaussianBlur(blur_limit=(3, 5), p=0.2),
+                A.MotionBlur(p=0.1),  # conveyor-belt movement
+            ],
+            seed=seed,
+        )
         self._setup_directories()
 
     def _setup_directories(self):
-        for split in ['train', 'val']:
+        for split in ("train", "val"):
             (self.dataset_dir / "images" / split).mkdir(parents=True, exist_ok=True)
             (self.dataset_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
 
+    # ------------------------------------------------------------------ textures
     def _generate_texture(self) -> np.ndarray:
-        """Creates a brushed metal texture."""
-        img = np.zeros((settings.IMG_SIZE, settings.IMG_SIZE, 3), dtype=np.uint8)
-        img[:] = (180, 180, 180) # Grey base
-        
-        # Add grain
-        noise = np.random.randn(settings.IMG_SIZE, settings.IMG_SIZE, 3) * 20
-        img = np.clip(img + noise, 0, 255).astype(np.uint8)
-        
-        # Add simulated lighting gradient
-        for i in range(settings.IMG_SIZE):
-            img[i, :, :] = np.clip(img[i, :, :] - (i / settings.IMG_SIZE) * 50, 0, 255)
-            
-        return img
+        """Brushed metal: grey base, horizontal grain, vertical lighting gradient."""
+        s = self.size
+        base = self.rng.randint(150, 200)
+        img = np.full((s, s, 3), base, dtype=np.float32)
+        grain = self.np_rng.normal(0, 1, (s, 1, 1)) * 12  # streaks along x
+        img += grain + self.np_rng.normal(0, 8, (s, s, 1))
+        gradient = np.linspace(0, self.rng.uniform(20, 60), s, dtype=np.float32)[:, None, None]
+        img -= gradient
+        return np.clip(img, 0, 255).astype(np.uint8)
 
-    def _add_defect(self, img: np.ndarray) -> tuple[np.ndarray, str]:
-        """Adds a random defect (Scratch or Stain) and returns label."""
-        defect_type = random.choice(['scratch', 'stain'])
-        h, w = settings.IMG_SIZE, settings.IMG_SIZE
-        
-        x_c, y_c, bbox_w, bbox_h = 0, 0, 0, 0
-        
-        if defect_type == 'scratch':
-            # Draw a line
-            x1, y1 = random.randint(50, w-50), random.randint(50, h-50)
-            x2 = x1 + random.randint(-100, 100)
-            y2 = y1 + random.randint(-100, 100)
-            cv2.line(img, (x1, y1), (x2, y2), (50, 50, 50), 2)
-            
-            # BBox logic
-            x_min, x_max = min(x1, x2), max(x1, x2)
-            y_min, y_max = min(y1, y2), max(y1, y2)
-            bbox_w = (x_max - x_min + 10) / w
-            bbox_h = (y_max - y_min + 10) / h
-            x_c = ((x_min + x_max) / 2) / w
-            y_c = ((y_min + y_max) / 2) / h
+    # ------------------------------------------------------------------- defects
+    def _bbox(self, x_min, y_min, x_max, y_max, pad=4):
+        s = self.size
+        x_min, y_min = max(0, x_min - pad), max(0, y_min - pad)
+        x_max, y_max = min(s - 1, x_max + pad), min(s - 1, y_max + pad)
+        return ((x_min + x_max) / 2 / s, (y_min + y_max) / 2 / s, (x_max - x_min) / s, (y_max - y_min) / s)
 
-        elif defect_type == 'stain':
-            # Draw a circle
-            center = (random.randint(50, w-50), random.randint(50, h-50))
-            radius = random.randint(10, 30)
-            cv2.circle(img, center, radius, (100, 100, 100), -1)
-            
-            # BBox logic
-            x_c = center[0] / w
-            y_c = center[1] / h
-            bbox_w = (radius * 2 + 5) / w
-            bbox_h = (radius * 2 + 5) / h
+    def _scratch(self, img):
+        s = self.size
+        x1, y1 = self.rng.randint(40, s - 40), self.rng.randint(40, s - 40)
+        length, angle = self.rng.randint(60, 220), self.rng.uniform(0, np.pi)
+        bend = self.rng.uniform(-25, 25)
+        t = np.linspace(0, 1, 24)
+        xs = x1 + np.cos(angle) * length * t - np.sin(angle) * bend * np.sin(np.pi * t)
+        ys = y1 + np.sin(angle) * length * t + np.cos(angle) * bend * np.sin(np.pi * t)
+        pts = np.stack([np.clip(xs, 0, s - 1), np.clip(ys, 0, s - 1)], axis=1).astype(np.int32)
+        shade = self.rng.randint(30, 80)
+        cv2.polylines(img, [pts], False, (shade, shade, shade), self.rng.randint(1, 3), cv2.LINE_AA)
+        return self._bbox(pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max())
 
-        # Clamp values
-        x_c, y_c = np.clip([x_c, y_c], 0, 1)
-        bbox_w, bbox_h = np.clip([bbox_w, bbox_h], 0, 1)
+    def _stain(self, img):
+        s = self.size
+        cx, cy = self.rng.randint(50, s - 50), self.rng.randint(50, s - 50)
+        r = self.rng.randint(14, 40)
+        angles = np.linspace(0, 2 * np.pi, 14, endpoint=False)
+        radii = r * (1 + 0.35 * self.np_rng.uniform(-1, 1, angles.size))
+        pts = np.stack([cx + radii * np.cos(angles), cy + radii * np.sin(angles)], axis=1).astype(np.int32)
+        mask = np.zeros(img.shape[:2], np.uint8)
+        cv2.fillPoly(mask, [pts], 255)
+        mask = cv2.GaussianBlur(mask, (0, 0), 3).astype(np.float32) / 255 * self.rng.uniform(0.35, 0.6)
+        tint = np.array([self.rng.randint(60, 110)] * 3, np.float32)
+        img[:] = (img * (1 - mask[..., None]) + tint * mask[..., None]).astype(np.uint8)
+        x, y, w, h = cv2.boundingRect(pts)
+        return self._bbox(x, y, x + w, y + h)
 
-        # Class 0 = Defect
-        return img, f"0 {x_c:.6f} {y_c:.6f} {bbox_w:.6f} {bbox_h:.6f}"
+    def _pit(self, img):
+        s = self.size
+        cx, cy = self.rng.randint(30, s - 30), self.rng.randint(30, s - 30)
+        r = self.rng.randint(4, 10)
+        cv2.circle(img, (cx, cy), r + 2, (225, 225, 225), 1, cv2.LINE_AA)  # bright rim
+        cv2.circle(img, (cx, cy), r, (25, 25, 25), -1, cv2.LINE_AA)  # dark crater
+        return self._bbox(cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2, pad=3)
 
+    def _add_defects(self, img):
+        labels = []
+        for _ in range(self.rng.choice((1, 1, 2, 3))):
+            cls = self.rng.randrange(len(CLASSES))
+            box = (self._scratch, self._stain, self._pit)[cls](img)
+            labels.append(f"{cls} " + " ".join(f"{v:.6f}" for v in box))
+        return labels
+
+    # ------------------------------------------------------------------- dataset
     def generate(self):
-        logger.info("🏭 initializing Factory Data Simulation...")
-        
-        splits = {
-            'train': self.num_train, 
-            'val': self.num_val
-        }
-        
-        for split, count in splits.items():
+        logger.info(f"Generating dataset: {self.num_train} train / {self.num_val} val, classes {CLASSES}")
+        counts = {c: 0 for c in CLASSES}
+        for split, count in (("train", self.num_train), ("val", self.num_val)):
             img_dir = self.dataset_dir / "images" / split
             lbl_dir = self.dataset_dir / "labels" / split
-            
             for i in tqdm(range(count), desc=f"Generating {split}"):
-                img = self._generate_texture()
-                
-                # Apply Augmentation
-                augmented = self.augmentor(image=img)['image']
-                
-                # 40% chance of defect
-                if random.random() < 0.4:
-                    augmented, annotation = self._add_defect(augmented)
-                    with open(lbl_dir / f"{split}_{i}.txt", "w") as f:
-                        f.write(annotation)
-                else:
-                    # Negative sample (Empty file)
-                    (lbl_dir / f"{split}_{i}.txt").touch()
-
-                cv2.imwrite(str(img_dir / f"{split}_{i}.jpg"), augmented)
+                img = self.augmentor(image=self._generate_texture())["image"]
+                labels = self._add_defects(img) if self.rng.random() < self.defect_rate else []
+                for line in labels:
+                    counts[CLASSES[int(line.split()[0])]] += 1
+                (lbl_dir / f"{split}_{i}.txt").write_text("\n".join(labels))
+                cv2.imwrite(str(img_dir / f"{split}_{i}.jpg"), img)
 
         self._write_yaml()
-        logger.success("✅ Dataset Generation Complete.")
+        logger.success(f"Dataset ready. Defect instances: {counts}")
+        return counts
 
     def _write_yaml(self):
         config = {
             "path": str(self.dataset_dir.absolute()),
             "train": "images/train",
             "val": "images/val",
-            "names": {0: "defect"}
+            "names": dict(enumerate(CLASSES)),
         }
         with open(settings.DATA_PATH / "data.yaml", "w") as f:
             yaml.dump(config, f)

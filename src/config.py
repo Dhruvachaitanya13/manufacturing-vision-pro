@@ -2,7 +2,7 @@ import sys
 import torch
 from pathlib import Path
 from typing import Union, Optional
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from loguru import logger
 
 # =============================================================================
@@ -30,8 +30,8 @@ class Settings(BaseSettings):
     """
     # Project Info
     PROJECT_NAME: str = "manufacturing_vision_pro"
-    VERSION: str = "2.1.0"
-    DEBUG_MODE: bool = True
+    VERSION: str = "3.0.0"
+    DEBUG_MODE: bool = False
 
     # Paths
     BASE_PATH: Path = BASE_DIR
@@ -45,11 +45,15 @@ class Settings(BaseSettings):
     EPOCHS: int = 25 # Increased for better convergence
     LEARNING_RATE: float = 0.01
     PATIENCE: int = 10 # Early stopping
+    SEED: int = 42
     
     # Inference Thresholds
     CONF_THRESHOLD: float = 0.55
     IOU_THRESHOLD: float = 0.45
     
+    # Upload limit for /inspect
+    MAX_UPLOAD_MB: int = 10
+
     # Hardware
     DEVICE: str = "cpu" # Will be updated dynamically
 
@@ -65,8 +69,7 @@ class Settings(BaseSettings):
             logger.warning("⚠️ No Accelerator Detected. Running on CPU (High Latency).")
             return "cpu"
 
-    class Config:
-        env_file = ".env"
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 # Initialize
 settings = Settings()
