@@ -23,3 +23,4 @@ class HealthCheckResponse(BaseModel):
     status: str
     device: str
     model_loaded: bool
+    classes: List[str] = []

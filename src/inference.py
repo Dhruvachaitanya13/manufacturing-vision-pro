@@ -99,7 +99,7 @@ class InferenceEngine:
                 })
 
             latency = (time.perf_counter() - start_ts) * 1000
-            
+
             return {
                 "filename": filename,
                 "status": "REJECT" if detections else "PASS",
@@ -111,3 +111,24 @@ class InferenceEngine:
         except Exception as e:
             logger.error(f"Inference Error on {filename}: {e}")
             raise e
+
+    @staticmethod
+    def annotate(image_bytes: bytes, detections: list) -> bytes:
+        """Draws detections on the original image and returns PNG bytes."""
+        img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Could not decode image.")
+        colors = {"scratch": (43, 75, 255), "stain": (0, 200, 255), "pit": (255, 120, 40)}
+        for det in detections:
+            b = det["bbox"]
+            color = colors.get(det["label"], (0, 255, 0))
+            cv2.rectangle(img, (b["x_min"], b["y_min"]), (b["x_max"], b["y_max"]), color, 2)
+            text = f'{det["label"]} {det["confidence"]:.2f}'
+            (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+            y = max(th + 4, b["y_min"])
+            cv2.rectangle(img, (b["x_min"], y - th - 4), (b["x_min"] + tw + 4, y), color, -1)
+            cv2.putText(img, text, (b["x_min"] + 2, y - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
+        ok, buf = cv2.imencode(".png", img)
+        if not ok:
+            raise ValueError("Could not encode annotated image.")
+        return buf.tobytes()
